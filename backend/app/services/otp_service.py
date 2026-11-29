@@ -1,13 +1,15 @@
 import email.mime.multipart
 import email.mime.text
 import hmac
+import json
 import logging
 import random
 import smtplib
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 
 from app.config import settings
 
@@ -222,6 +224,45 @@ class OtpService:
         }
 
     @classmethod
+    def _build_email_content(cls, otp: str, purpose: str) -> Tuple[str, str, str]:
+        """Builds subject, plain-text, and HTML body for OTP emails."""
+        purpose_upper = (purpose or "LOGIN").upper()
+        action_label = "Account Registration Verification" if purpose_upper == "SIGNUP" else "Two-Factor Login Verification"
+        subject = f"SERN Security: {otp} is your {action_label} Code"
+        text_content = (
+            f"SERN Smart Emergency Response Network\n"
+            f"{action_label}\n"
+            f"Your 6-digit verification code is: {otp}\n"
+            f"Valid for 5 minutes. Do not share this code."
+        )
+        html_content = f"""
+        <div style="font-family: Arial, sans-serif; background-color: #0b1727; color: #f8fafc; padding: 25px; border-radius: 12px; max-width: 480px; margin: auto; border: 1px solid #1e3a5f;">
+          <div style="text-align: center; margin-bottom: 20px;">
+            <h2 style="color: #38bdf8; margin: 0;">SERN</h2>
+            <p style="color: #94a3b8; font-size: 13px; margin: 4px 0 0;">Smart Emergency Response Network</p>
+          </div>
+          <div style="background: rgba(15, 23, 42, 0.9); padding: 20px; border-radius: 8px; border: 1px solid #334155; text-align: center;">
+            <p style="color: #cbd5e1; font-size: 14px; margin-top: 0;">{action_label} Code:</p>
+            <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8; margin: 15px 0;">{otp}</div>
+            <p style="color: #64748b; font-size: 12px; margin-bottom: 0;">Valid for 5 minutes. Do not share this code with anyone.</p>
+          </div>
+        </div>
+        """
+        return subject, text_content, html_content
+
+    @classmethod
+    def _post_json_https(cls, url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
+        """Executes an HTTPS POST JSON request over port 443."""
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", **headers},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return resp.status
+
+    @classmethod
     def _dispatch_real_email(
         cls,
         recipient_email: str,
@@ -229,47 +270,90 @@ class OtpService:
         purpose: str,
         raise_on_smtp_error: bool = False,
     ) -> str:
-        """Send live email via SMTP (supports TLS port 587 & SSL port 465) if configured in .env."""
+        """
+        Sends live email over HTTPS port 443 (Gmail Apps Script webhook, Brevo, or Resend)
+        when configured, or falls back to standard SMTP (587/465) for local/VPS hosting.
+        """
+        subject, text_content, html_content = cls._build_email_content(otp, purpose)
+        from_addr = (settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "onboarding@resend.dev").strip()
+
+        # 1. Google Apps Script Gmail Webhook (HTTPS port 443 - free, uses your own Gmail)
+        gmail_webhook = (settings.GMAIL_WEBHOOK_URL or "").strip()
+        if gmail_webhook:
+            try:
+                status_code = cls._post_json_https(
+                    gmail_webhook,
+                    {"to": recipient_email, "subject": subject, "text": text_content, "html": html_content},
+                    {},
+                )
+                if 200 <= status_code < 400:
+                    logger.info("[GMAIL WEBHOOK DELIVERED] OTP email sent to %s", recipient_email)
+                    return "DELIVERED_REAL_EMAIL"
+            except Exception as exc:
+                logger.error("[GMAIL WEBHOOK FAILED] %s", exc)
+                if raise_on_smtp_error:
+                    raise RuntimeError(f"Failed to send verification email via Gmail Webhook: {str(exc)}")
+                return f"EMAIL_FALLBACK_SIMULATED: {str(exc)}"
+
+        # 2. Brevo HTTP API (HTTPS port 443 - 300 free/day, sends to any email)
+        brevo_key = (settings.BREVO_API_KEY or "").strip()
+        if brevo_key:
+            try:
+                status_code = cls._post_json_https(
+                    "https://api.brevo.com/v3/smtp/email",
+                    {
+                        "sender": {"name": "SERN Emergency Network", "email": from_addr},
+                        "to": [{"email": recipient_email}],
+                        "subject": subject,
+                        "textContent": text_content,
+                        "htmlContent": html_content,
+                    },
+                    {"api-key": brevo_key, "Accept": "application/json"},
+                )
+                if 200 <= status_code < 300:
+                    logger.info("[BREVO HTTPS DELIVERED] OTP email sent to %s", recipient_email)
+                    return "DELIVERED_REAL_EMAIL"
+            except Exception as exc:
+                logger.error("[BREVO HTTPS FAILED] %s", exc)
+                if raise_on_smtp_error:
+                    raise RuntimeError(f"Failed to send verification email via Brevo API: {str(exc)}")
+                return f"EMAIL_FALLBACK_SIMULATED: {str(exc)}"
+
+        # 3. Resend HTTP API (HTTPS port 443)
+        resend_key = (settings.RESEND_API_KEY or "").strip()
+        if resend_key:
+            try:
+                resend_from = from_addr if "@" in from_addr else "SERN <onboarding@resend.dev>"
+                status_code = cls._post_json_https(
+                    "https://api.resend.com/emails",
+                    {"from": resend_from, "to": [recipient_email], "subject": subject, "html": html_content},
+                    {"Authorization": f"Bearer {resend_key}"},
+                )
+                if 200 <= status_code < 300:
+                    logger.info("[RESEND HTTPS DELIVERED] OTP email sent to %s", recipient_email)
+                    return "DELIVERED_REAL_EMAIL"
+            except Exception as exc:
+                logger.error("[RESEND HTTPS FAILED] %s", exc)
+                if raise_on_smtp_error:
+                    raise RuntimeError(f"Failed to send verification email via Resend API: {str(exc)}")
+                return f"EMAIL_FALLBACK_SIMULATED: {str(exc)}"
+
+        # 4. Standard SMTP (Ports 587/465 - works locally; blocked on Render Free Tier)
         smtp_user = (settings.SMTP_USER or "").strip()
         smtp_pass = (settings.SMTP_PASSWORD or "").replace(" ", "").strip()
 
         if not (smtp_user and smtp_pass):
             logger.info(
-                "[EMAIL SIMULATED] SMTP credentials not configured. OTP %s logged for email %s",
+                "[EMAIL SIMULATED] No email provider configured. OTP %s logged for email %s",
                 otp, recipient_email
             )
             return "SIMULATED_DISPATCH"
 
         try:
-            from_addr = (settings.SMTP_FROM_EMAIL or smtp_user).strip()
-            purpose_upper = (purpose or "LOGIN").upper()
-            action_label = "Account Registration Verification" if purpose_upper == "SIGNUP" else "Two-Factor Login Verification"
-
             msg = email.mime.multipart.MIMEMultipart("alternative")
-            msg["Subject"] = f"SERN Security: {otp} is your {action_label} Code"
+            msg["Subject"] = subject
             msg["From"] = f"SERN Emergency Network <{from_addr}>"
             msg["To"] = recipient_email
-
-            text_content = (
-                f"SERN Smart Emergency Response Network\n"
-                f"{action_label}\n"
-                f"Your 6-digit verification code is: {otp}\n"
-                f"Valid for 5 minutes. Do not share this code."
-            )
-            html_content = f"""
-            <div style="font-family: Arial, sans-serif; background-color: #0b1727; color: #f8fafc; padding: 25px; border-radius: 12px; max-width: 480px; margin: auto; border: 1px solid #1e3a5f;">
-              <div style="text-align: center; margin-bottom: 20px;">
-                <h2 style="color: #38bdf8; margin: 0;">SERN</h2>
-                <p style="color: #94a3b8; font-size: 13px; margin: 4px 0 0;">Smart Emergency Response Network</p>
-              </div>
-              <div style="background: rgba(15, 23, 42, 0.9); padding: 20px; border-radius: 8px; border: 1px solid #334155; text-align: center;">
-                <p style="color: #cbd5e1; font-size: 14px; margin-top: 0;">{action_label} Code:</p>
-                <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8; margin: 15px 0;">{otp}</div>
-                <p style="color: #64748b; font-size: 12px; margin-bottom: 0;">Valid for 5 minutes. Do not share this code with anyone.</p>
-              </div>
-            </div>
-            """
-
             msg.attach(email.mime.text.MIMEText(text_content, "plain"))
             msg.attach(email.mime.text.MIMEText(html_content, "html"))
 
@@ -286,10 +370,16 @@ class OtpService:
             logger.info("[SMTP EMAIL DELIVERED] Successfully delivered OTP to %s", recipient_email)
             return "DELIVERED_REAL_EMAIL"
         except Exception as exc:
-            logger.error("[SMTP EMAIL FAILED] Could not send email to %s: %s", recipient_email, exc)
+            err_str = str(exc)
+            logger.error("[SMTP EMAIL FAILED] Could not send email to %s: %s", recipient_email, err_str)
             if raise_on_smtp_error:
-                raise RuntimeError(f"Failed to send verification email via SMTP: {str(exc)}")
-            return f"EMAIL_FALLBACK_SIMULATED: {str(exc)}"
+                if "101" in err_str or "unreachable" in err_str.lower() or "timed out" in err_str.lower():
+                    raise RuntimeError(
+                        "Render Free Tier blocks SMTP ports 465/587. Set GMAIL_WEBHOOK_URL or BREVO_API_KEY "
+                        "in Render Environment Variables to send real emails over HTTPS (port 443)."
+                    )
+                raise RuntimeError(f"Failed to send verification email via SMTP: {err_str}")
+            return f"EMAIL_FALLBACK_SIMULATED: {err_str}"
 
     @classmethod
     def _dispatch_real_sms(cls, phone_10_digit: str, otp: str) -> str:

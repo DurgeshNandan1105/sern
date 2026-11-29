@@ -1,9 +1,18 @@
 import uuid
+from unittest.mock import patch, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
+from app.config import settings
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolate_email_provider_settings(monkeypatch):
+    """Ensure local .env email credentials do not trigger real network calls in unit tests."""
+    for attr in ("SMTP_USER", "SMTP_PASSWORD", "GMAIL_WEBHOOK_URL", "BREVO_API_KEY", "RESEND_API_KEY"):
+        monkeypatch.setattr(settings, attr, "")
 
 
 def test_send_and_verify_otp_flow():
@@ -371,3 +380,73 @@ def test_unique_username_login_by_username_and_smtp_live_dispatch():
         mock_smtp_inst.starttls.assert_called_once()
         mock_smtp_inst.login.assert_called_once_with("sender@gmail.com", "abcdefghijklmnop")
         mock_smtp_inst.sendmail.assert_called_once()
+
+
+def test_https_email_providers_brevo_and_gmail_webhook():
+    """HTTPS port-443 email providers (Brevo & Gmail Webhook) work without SMTP ports."""
+    uniq = uuid.uuid4().hex[:6]
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.read.return_value = b'{"ok": true}'
+    mock_ctx = MagicMock()
+    mock_ctx.__enter__.return_value = mock_resp
+
+    with patch.object(settings, "GMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/demo/exec"), \
+         patch.object(settings, "BREVO_API_KEY", ""), \
+         patch.object(settings, "RESEND_API_KEY", ""), \
+         patch("app.services.otp_service.urllib.request.urlopen", return_value=mock_ctx) as mock_urlopen:
+        res = client.post("/api/auth/register/initiate", json={
+            "username": f"webhook_user_{uniq}",
+            "name": "Webhook User",
+            "email": f"webhook_{uniq}@gmail.com",
+            "password": "Password@123",
+            "role": "Public Citizen"
+        })
+        assert res.status_code == 200
+        body = res.json()
+        assert body["delivery_mode"] == "SMTP_LIVE"
+        assert "otp_preview" not in body
+        req_obj = mock_urlopen.call_args[0][0]
+        assert req_obj.full_url == "https://script.google.com/macros/s/demo/exec"
+
+    with patch.object(settings, "GMAIL_WEBHOOK_URL", ""), \
+         patch.object(settings, "BREVO_API_KEY", "xkeysib-test-key"), \
+         patch.object(settings, "SMTP_FROM_EMAIL", "sender@gmail.com"), \
+         patch("app.services.otp_service.urllib.request.urlopen", return_value=mock_ctx) as mock_urlopen:
+        res2 = client.post("/api/auth/register/initiate", json={
+            "username": f"brevo_user_{uniq}",
+            "name": "Brevo User",
+            "email": f"brevo_{uniq}@gmail.com",
+            "password": "Password@123",
+            "role": "Public Citizen"
+        })
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["delivery_mode"] == "SMTP_LIVE"
+        assert "otp_preview" not in body2
+        req_obj2 = mock_urlopen.call_args[0][0]
+        assert req_obj2.full_url == "https://api.brevo.com/v3/smtp/email"
+        assert req_obj2.get_header("Api-key") == "xkeysib-test-key"
+
+
+def test_smtp_errno_101_render_block_returns_actionable_502():
+    """When SMTP raises Errno 101 (Render Free Tier blocked port), surface HTTPS workaround hint."""
+    uniq = uuid.uuid4().hex[:6]
+    with patch.object(settings, "GMAIL_WEBHOOK_URL", ""), \
+         patch.object(settings, "BREVO_API_KEY", ""), \
+         patch.object(settings, "RESEND_API_KEY", ""), \
+         patch.object(settings, "SMTP_USER", "sender@gmail.com"), \
+         patch.object(settings, "SMTP_PASSWORD", "abcd efgh ijkl mnop"), \
+         patch.object(settings, "SMTP_PORT", 587), \
+         patch("app.services.otp_service.smtplib.SMTP", side_effect=OSError(101, "Network is unreachable")):
+        res = client.post("/api/auth/register/initiate", json={
+            "username": f"blocked_smtp_{uniq}",
+            "name": "Blocked SMTP",
+            "email": f"blocked_smtp_{uniq}@gmail.com",
+            "password": "Password@123",
+            "role": "Public Citizen"
+        })
+        assert res.status_code == 502
+        detail = res.json()["detail"]
+        assert "465/587" in detail
+        assert "BREVO_API_KEY" in detail

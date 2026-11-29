@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: Optional[str] = None
     SMTP_FROM_EMAIL: Optional[str] = None
 
+    # HTTPS (Port 443) Email Providers (Required on Render Free Tier where SMTP 465/587 are blocked)
+    BREVO_API_KEY: Optional[str] = None
+    RESEND_API_KEY: Optional[str] = None
+    GMAIL_WEBHOOK_URL: Optional[str] = None
+
     # Firebase Cloud Messaging (FCM) Credentials
     FCM_SERVER_KEY: Optional[str] = None
     FCM_PROJECT_ID: Optional[str] = None
