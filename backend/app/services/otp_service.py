@@ -252,15 +252,35 @@ class OtpService:
 
     @classmethod
     def _post_json_https(cls, url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
-        """Executes an HTTPS POST JSON request over port 443."""
+        """Executes an HTTPS POST JSON request over port 443 and surfaces provider JSON error details."""
+        req_headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "SERN-Emergency-Backend/1.0",
+            **headers,
+        }
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
+            headers=req_headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            return resp.status
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            raw_body = ""
+            try:
+                raw_body = exc.read().decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+            detail = exc.reason or f"HTTP {exc.code}"
+            if raw_body:
+                try:
+                    parsed = json.loads(raw_body)
+                    detail = parsed.get("message") or parsed.get("error") or raw_body[:300]
+                except Exception:
+                    detail = raw_body[:300]
+            raise RuntimeError(f"HTTP {exc.code} ({detail})") from exc
 
     @classmethod
     def _dispatch_real_email(

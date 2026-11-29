@@ -427,6 +427,35 @@ def test_https_email_providers_brevo_and_gmail_webhook():
         req_obj2 = mock_urlopen.call_args[0][0]
         assert req_obj2.full_url == "https://api.brevo.com/v3/smtp/email"
         assert req_obj2.get_header("Api-key") == "xkeysib-test-key"
+        assert req_obj2.get_header("User-agent") == "SERN-Emergency-Backend/1.0"
+
+
+def test_brevo_http_403_surfaces_json_reason():
+    """HTTP error responses from Brevo include the parsed JSON message for diagnostics."""
+    import io
+    import urllib.error
+
+    uniq = uuid.uuid4().hex[:6]
+    err_body = io.BytesIO(b'{"message": "unrecognised IP address", "code": "unauthorized"}')
+    http_err = urllib.error.HTTPError(
+        "https://api.brevo.com/v3/smtp/email", 403, "Forbidden", {}, err_body
+    )
+
+    with patch.object(settings, "GMAIL_WEBHOOK_URL", ""), \
+         patch.object(settings, "BREVO_API_KEY", "xkeysib-test-key"), \
+         patch.object(settings, "SMTP_FROM_EMAIL", "sender@gmail.com"), \
+         patch("app.services.otp_service.urllib.request.urlopen", side_effect=http_err):
+        res = client.post("/api/auth/register/initiate", json={
+            "username": f"brevo_403_{uniq}",
+            "name": "Brevo 403",
+            "email": f"brevo_403_{uniq}@gmail.com",
+            "password": "Password@123",
+            "role": "Public Citizen"
+        })
+        assert res.status_code == 502
+        detail = res.json()["detail"]
+        assert "HTTP 403" in detail
+        assert "unrecognised IP address" in detail
 
 
 def test_smtp_errno_101_render_block_returns_actionable_502():
