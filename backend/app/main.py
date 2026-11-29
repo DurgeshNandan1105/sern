@@ -35,6 +35,29 @@ async def lifespan(app: FastAPI):
     # Application startup: Create database tables
     logger.info("Initializing database tables for SERN MVP...")
     Base.metadata.create_all(bind=engine)
+
+    # Ensure backward-compatible columns and partial unique username index exist on pre-existing SQLite databases
+    try:
+        from sqlalchemy import inspect, text
+        inspector = inspect(engine)
+        if "users" in inspector.get_table_names():
+            cols = {col["name"] for col in inspector.get_columns("users")}
+            with engine.begin() as conn:
+                if "is_email_verified" not in cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN is_email_verified BOOLEAN NOT NULL DEFAULT 1"))
+                    logger.info("Migrated users table: added is_email_verified column.")
+                if "username" not in cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN username VARCHAR(60)"))
+                    logger.info("Migrated users table: added username column.")
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_username_partial "
+                        "ON users (lower(username)) WHERE username IS NOT NULL AND username != ''"
+                    )
+                )
+    except Exception as mig_exc:
+        logger.warning("Schema migration check notice: %s", mig_exc)
+
     logger.info("Database tables initialized successfully.")
     
     # Seed initial data if tables are empty

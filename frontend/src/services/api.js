@@ -219,8 +219,38 @@ export const sernApi = {
       body: JSON.stringify(payload)
     }),
 
+  initiateRegister: (payload) =>
+    request('/auth/register/initiate', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  verifyRegisterOtp: (payload) =>
+    request('/auth/register/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
   login: (payload) =>
     request('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  initiateLogin: (payload) =>
+    request('/auth/login/initiate', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  verifyLoginOtp: (payload) =>
+    request('/auth/login/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  resendEmailOtp: (payload) =>
+    request('/auth/otp/resend', {
       method: 'POST',
       body: JSON.stringify(payload)
     }),

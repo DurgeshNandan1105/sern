@@ -2,10 +2,12 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Header, status
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -103,12 +105,26 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+    username: Optional[str] = None
     role: Optional[str] = "Ambulance Staff"
     credential_id: Optional[str] = None
 
 
+class VerifyEmailOtpRequest(BaseModel):
+    email: Optional[str] = None
+    identifier: Optional[str] = None
+    otp: str
+
+
+class ResendEmailOtpRequest(BaseModel):
+    email: Optional[str] = None
+    identifier: Optional[str] = None
+    purpose: str = "SIGNUP"
+
+
 class LoginRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
+    identifier: Optional[str] = None
     password: str
     role: Optional[str] = None
 
@@ -126,32 +142,56 @@ class VerifyOtpRequest(BaseModel):
     name: Optional[str] = None
 
 
-@router.post("/register", status_code=status.HTTP_201_CREATED)
-def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
-    """
-    Registers a new personnel account with email and password.
-    Persists user credentials in the database and returns an authenticated JWT session token.
-    """
-    clean_email = payload.email.strip().lower()
-    if not clean_email or "@" not in clean_email:
+USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{3,30}$")
+
+
+def _validate_signup_payload(payload: RegisterRequest, db: Session) -> dict:
+    """Validates signup fields, enforces unique username & email and >= 8 char password rule."""
+    clean_username: Optional[str] = None
+    if payload.username is not None and payload.username.strip():
+        clean_username = payload.username.strip().lstrip("@").lower()
+        if not USERNAME_PATTERN.match(clean_username):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Username must be 3-30 characters and contain only letters, numbers, '.', '_', or '-'."
+            )
+        existing_username = (
+            db.query(User)
+            .filter(func.lower(User.username) == clean_username)
+            .first()
+        )
+        if existing_username:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Username '@{clean_username}' is already taken. Please choose another username."
+            )
+
+    clean_email = (payload.email or "").strip().lower()
+    if not clean_email or "@" not in clean_email or "." not in clean_email.split("@")[-1]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A valid email address is required."
         )
 
-    if not payload.name or len(payload.name.strip()) < 2:
+    clean_name = (payload.name or "").strip()
+    if len(clean_name) < 2:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Full name is required (minimum 2 characters)."
         )
 
-    if not payload.password or len(payload.password) < 6:
+    if not payload.password or len(payload.password) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must be at least 6 characters."
+            detail="Password must be at least 8 characters."
         )
 
-    # Check if user already exists
+    if len(payload.password) > 64:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must not exceed 64 characters."
+        )
+
     existing = db.query(User).filter(User.email == clean_email).first()
     if existing:
         raise HTTPException(
@@ -159,101 +199,278 @@ def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
             detail="An account is already registered with this email. Please log in directly."
         )
 
-    # Validate HQ Security Passcode for Administrator role
     role = payload.role or "Ambulance Staff"
+    clean_cred = (payload.credential_id or "").strip()
     if role == "Administrator":
         expected_passcode = "ADMIN-HQ-2026"
-        if payload.credential_id and payload.credential_id.strip() != expected_passcode:
+        if clean_cred and clean_cred != expected_passcode:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid HQ Security Passcode for Administrator registration."
             )
 
-    new_user = User(
-        name=payload.name.strip(),
-        email=clean_email,
-        password_hash=hash_password(payload.password),
-        role=role,
-        credential_id=(payload.credential_id or "").strip()
-    )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-
-    token = create_access_token({
-        "sub": str(new_user.id),
-        "email": new_user.email,
-        "role": new_user.role,
-        "name": new_user.name
-    })
-
     return {
-        "success": True,
-        "message": "Account created successfully. You are now logged in.",
-        "token": token,
-        "user": {
-            "id": new_user.id,
-            "name": new_user.name,
-            "email": new_user.email,
-            "role": new_user.role,
-            "credential_id": new_user.credential_id,
-            "isVerified": True
-        }
+        "username": clean_username,
+        "name": clean_name,
+        "email": clean_email,
+        "password_hash": hash_password(payload.password),
+        "role": role,
+        "credential_id": clean_cred,
     }
 
 
-@router.post("/login")
-def login_user(payload: LoginRequest, db: Session = Depends(get_db)):
-    """
-    Authenticates user with email and password.
-    Strictly verifies user has previously signed up. Unregistered users are instructed to register first.
-    """
-    clean_email = payload.email.strip().lower()
-    if not clean_email or "@" not in clean_email:
+def _resolve_user_by_identifier(identifier_or_email: Optional[str], db: Session) -> Optional[User]:
+    """Resolves a User by either email or unique username."""
+    raw = (identifier_or_email or "").strip().lower()
+    if not raw:
+        return None
+    if "@" in raw and "." in raw.split("@")[-1]:
+        return db.query(User).filter(User.email == raw).first()
+    return db.query(User).filter(func.lower(User.username) == raw.lstrip("@")).first()
+
+
+def _authenticate_credentials(identifier_or_email: Optional[str], password: str, db: Session) -> User:
+    """Resolves user by email or username, ensures account exists, and verifies password hash."""
+    raw = (identifier_or_email or "").strip().lower()
+    if not raw:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Valid email address is required."
+            detail="Username or email address is required."
         )
 
-    if not payload.password:
+    if not password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Password is required."
         )
 
-    user = db.query(User).filter(User.email == clean_email).first()
+    user = _resolve_user_by_identifier(raw, db)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="No account found with this email. Please sign up first to create your personnel account."
+            detail="No account found with this username or email. Please sign up first to create your personnel account."
         )
 
-    if not verify_password(payload.password, user.password_hash):
+    if not verify_password(password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect password. Please verify your credentials and try again."
         )
 
+    return user
+
+
+def _build_auth_response(user: User, message: str) -> dict:
+    """Issues JWT token and returns standardized user session payload."""
     token = create_access_token({
         "sub": str(user.id),
+        "username": user.username,
         "email": user.email,
         "role": user.role,
         "name": user.name
     })
-
     return {
         "success": True,
-        "message": "Login successful.",
+        "message": message,
         "token": token,
         "user": {
             "id": user.id,
+            "username": user.username,
             "name": user.name,
             "email": user.email,
             "role": user.role,
             "credential_id": user.credential_id,
-            "isVerified": True
+            "isEmailVerified": bool(user.is_email_verified),
+            "isVerified": bool(user.is_email_verified),
         }
     }
+
+
+@router.post("/register/initiate")
+def initiate_register_with_otp(payload: RegisterRequest, db: Session = Depends(get_db)):
+    """
+    Step 1 of 2-Step Signup:
+    Validates unique username, lowercased email, min-8-char password, uniqueness, and role credential
+    BEFORE sending a 6-digit Email OTP (5-minute expiry). User is NOT created until OTP is verified.
+    """
+    pending_user = _validate_signup_payload(payload, db)
+    try:
+        return OtpService.generate_email_otp(
+            email_addr=pending_user["email"],
+            purpose="SIGNUP",
+            pending_data=pending_user,
+            enforce_cooldown=False,
+        )
+    except RuntimeError as smtp_exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(smtp_exc)
+        )
+
+
+@router.post("/register/verify", status_code=status.HTTP_201_CREATED)
+def verify_register_otp(payload: VerifyEmailOtpRequest, db: Session = Depends(get_db)):
+    """
+    Step 2 of 2-Step Signup:
+    Verifies the 6-digit Email OTP, creates the User with is_email_verified=True,
+    and returns an authenticated JWT session.
+    """
+    clean_email = (payload.email or payload.identifier or "").strip().lower()
+    verification = OtpService.verify_email_otp(clean_email, payload.otp, purpose="SIGNUP")
+    if not verification.get("verified"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=verification.get("error", "Invalid or expired OTP.")
+        )
+
+    pending = verification.get("pending_data")
+    if not pending:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Pending registration session expired. Please submit your details again."
+        )
+
+    if db.query(User).filter(User.email == clean_email).first():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account is already registered with this email. Please sign in directly."
+        )
+
+    if pending.get("username") and db.query(User).filter(func.lower(User.username) == pending["username"]).first():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Username '@{pending['username']}' was just claimed. Please choose another username."
+        )
+
+    new_user = User(
+        username=pending.get("username"),
+        name=pending["name"],
+        email=pending["email"],
+        password_hash=pending["password_hash"],
+        role=pending["role"],
+        credential_id=pending["credential_id"],
+        is_email_verified=True,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+
+    return _build_auth_response(new_user, "Email verified and account created successfully.")
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
+    """
+    Direct registration endpoint (enforces unique username, email, and min-8-char password).
+    """
+    pending_user = _validate_signup_payload(payload, db)
+    new_user = User(
+        username=pending_user.get("username"),
+        name=pending_user["name"],
+        email=pending_user["email"],
+        password_hash=pending_user["password_hash"],
+        role=pending_user["role"],
+        credential_id=pending_user["credential_id"],
+        is_email_verified=True,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return _build_auth_response(new_user, "Account created successfully. You are now logged in.")
+
+
+@router.post("/login/initiate")
+def initiate_login_with_otp(payload: LoginRequest, db: Session = Depends(get_db)):
+    """
+    Step 1 of Strict 2FA Login:
+    Verifies username or email + password, then dispatches a 6-digit Email OTP to verified email.
+    """
+    user = _authenticate_credentials(payload.identifier or payload.email, payload.password, db)
+    try:
+        return OtpService.generate_email_otp(
+            email_addr=user.email,
+            purpose="LOGIN",
+            pending_data={"user_id": user.id},
+            enforce_cooldown=False,
+        )
+    except RuntimeError as smtp_exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(smtp_exc)
+        )
+
+
+@router.post("/login/verify")
+def verify_login_otp(payload: VerifyEmailOtpRequest, db: Session = Depends(get_db)):
+    """
+    Step 2 of Strict 2FA Login:
+    Verifies the 6-digit Email OTP, confirms is_email_verified=True, and logs user in via JWT.
+    """
+    target_email = (payload.email or "").strip().lower()
+    if not target_email and payload.identifier:
+        resolved = _resolve_user_by_identifier(payload.identifier, db)
+        target_email = resolved.email if resolved else ""
+
+    verification = OtpService.verify_email_otp(target_email, payload.otp, purpose="LOGIN")
+    if not verification.get("verified"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=verification.get("error", "Invalid or expired OTP.")
+        )
+
+    user = db.query(User).filter(User.email == target_email).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found. Please sign up first."
+        )
+
+    if not user.is_email_verified:
+        user.is_email_verified = True
+        db.commit()
+        db.refresh(user)
+
+    return _build_auth_response(user, "Two-factor Email OTP verified. Login successful.")
+
+
+@router.post("/login")
+def login_user(payload: LoginRequest, db: Session = Depends(get_db)):
+    """
+    Password authentication endpoint supporting email or unique username.
+    """
+    user = _authenticate_credentials(payload.identifier or payload.email, payload.password, db)
+    return _build_auth_response(user, "Login successful.")
+
+
+@router.post("/otp/resend")
+def resend_email_otp(payload: ResendEmailOtpRequest, db: Session = Depends(get_db)):
+    """
+    Resends a 6-digit Email OTP for an active SIGNUP or LOGIN session (60s cooldown enforced).
+    """
+    target_email = (payload.email or "").strip().lower()
+    if not target_email and payload.identifier:
+        resolved = _resolve_user_by_identifier(payload.identifier, db)
+        target_email = resolved.email if resolved else ""
+
+    try:
+        res = OtpService.resend_email_otp(target_email, purpose=payload.purpose)
+    except RuntimeError as smtp_exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(smtp_exc)
+        )
+
+    if not res.get("success"):
+        if res.get("cooldown_remaining"):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=res["error"]
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.get("error", "Unable to resend OTP.")
+        )
+    return res
 
 
 @router.post("/send-otp")

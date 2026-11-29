@@ -212,3 +212,162 @@ def test_role_based_authorization_citizen_forbidden():
     dispatch_resp = client.post("/api/emergencies/1/dispatch", headers=headers)
     assert dispatch_resp.status_code == 403
     assert "Access denied" in dispatch_resp.json()["detail"]
+
+
+def test_two_step_signup_and_strict_2fa_login_email_otp():
+    test_email = f"TwoStep_{uuid.uuid4().hex[:8]}@SERN.gov.in"
+    lower_email = test_email.lower()
+    valid_password = "MyPass12"  # exact 8 chars (min 8 rule)
+
+    # 1. Password shorter than 8 characters is rejected before sending any OTP
+    short_pw = client.post("/api/auth/register/initiate", json={
+        "name": "Aarav Sharma",
+        "email": test_email,
+        "password": "short7",
+        "role": "Public Citizen"
+    })
+    assert short_pw.status_code == 400
+    assert "8 characters" in short_pw.json()["detail"].lower()
+
+    # 2. Step 1 Signup: initiate sends 6-digit OTP; user is NOT yet persisted in DB
+    init_reg = client.post("/api/auth/register/initiate", json={
+        "name": "Aarav Sharma",
+        "email": test_email,
+        "password": valid_password,
+        "role": "Public Citizen"
+    })
+    assert init_reg.status_code == 200
+    reg_init_data = init_reg.json()
+    assert reg_init_data["success"] is True
+    assert reg_init_data["email"] == lower_email
+    assert reg_init_data["expires_in_seconds"] == 300
+    assert reg_init_data["resend_cooldown_seconds"] == 60
+    signup_otp = reg_init_data["otp_preview"]
+    assert len(signup_otp) == 6
+
+    # Login before verifying signup OTP must return 404 (account not saved yet!)
+    premature_login = client.post("/api/auth/login/initiate", json={
+        "email": lower_email,
+        "password": valid_password
+    })
+    assert premature_login.status_code == 404
+
+    # 3. Immediate resend within 60s cooldown returns 429 Too Many Requests
+    early_resend = client.post("/api/auth/otp/resend", json={
+        "email": lower_email,
+        "purpose": "SIGNUP"
+    })
+    assert early_resend.status_code == 429
+
+    # 4. Wrong OTP rejected
+    bad_verify = client.post("/api/auth/register/verify", json={
+        "email": lower_email,
+        "otp": "000000"
+    })
+    assert bad_verify.status_code == 400
+
+    # 5. Step 2 Signup: valid OTP persists verified user & returns JWT
+    good_verify = client.post("/api/auth/register/verify", json={
+        "email": lower_email,
+        "otp": signup_otp
+    })
+    assert good_verify.status_code == 201
+    verify_data = good_verify.json()
+    assert verify_data["success"] is True
+    assert len(verify_data["token"].split(".")) == 3
+    assert verify_data["user"]["email"] == lower_email
+    assert verify_data["user"]["isEmailVerified"] is True
+
+    # 6. Duplicate initiate for already-verified email returns 409 Conflict
+    dup_init = client.post("/api/auth/register/initiate", json={
+        "name": "Aarav Sharma",
+        "email": test_email,
+        "password": valid_password,
+        "role": "Public Citizen"
+    })
+    assert dup_init.status_code == 409
+
+    # 7. Step 1 Login (Strict 2FA): wrong password returns 401
+    bad_login = client.post("/api/auth/login/initiate", json={
+        "email": test_email,
+        "password": "WrongPassword!"
+    })
+    assert bad_login.status_code == 401
+
+    # 8. Step 1 Login: valid password sends Login Email OTP
+    init_login = client.post("/api/auth/login/initiate", json={
+        "email": test_email,
+        "password": valid_password
+    })
+    assert init_login.status_code == 200
+    login_otp = init_login.json()["otp_preview"]
+    assert len(login_otp) == 6
+
+    # 9. Step 2 Login: verify Login Email OTP returns JWT & user
+    verify_login = client.post("/api/auth/login/verify", json={
+        "email": lower_email,
+        "otp": login_otp
+    })
+    assert verify_login.status_code == 200
+    login_res = verify_login.json()
+    assert login_res["success"] is True
+    assert len(login_res["token"].split(".")) == 3
+    assert login_res["user"]["isEmailVerified"] is True
+
+
+def test_unique_username_login_by_username_and_smtp_live_dispatch():
+    from unittest.mock import patch, MagicMock
+    from app.config import settings
+
+    uniq = uuid.uuid4().hex[:6]
+    username = f"Medic_{uniq}"
+    email1 = f"medic1_{uniq}@sern.gov.in"
+    email2 = f"medic2_{uniq}@sern.gov.in"
+    pw = "StrongPass8"
+
+    # 1. Signup with unique username
+    init_res = client.post("/api/auth/register/initiate", json={
+        "username": username,
+        "name": "Medic One",
+        "email": email1,
+        "password": pw,
+        "role": "Public Citizen"
+    })
+    assert init_res.status_code == 200
+    otp1 = init_res.json()["otp_preview"]
+    ver_res = client.post("/api/auth/register/verify", json={"email": email1, "otp": otp1})
+    assert ver_res.status_code == 201
+    assert ver_res.json()["user"]["username"] == username.lower()
+
+    # 2. Different email with same username (case-insensitive) must be rejected with 409
+    dup_user_res = client.post("/api/auth/register/initiate", json={
+        "username": username.upper(),
+        "name": "Medic Two",
+        "email": email2,
+        "password": pw,
+        "role": "Public Citizen"
+    })
+    assert dup_user_res.status_code == 409
+    assert "already taken" in dup_user_res.json()["detail"].lower()
+
+    # 3. Login using USERNAME (not email) with mocked real Gmail SMTP App Password (including spaces)
+    mock_smtp_inst = MagicMock()
+    mock_smtp_cls = MagicMock()
+    mock_smtp_cls.return_value.__enter__.return_value = mock_smtp_inst
+
+    with patch.object(settings, "SMTP_USER", "sender@gmail.com"), \
+         patch.object(settings, "SMTP_PASSWORD", "abcd efgh ijkl mnop"), \
+         patch.object(settings, "SMTP_PORT", 587), \
+         patch("app.services.otp_service.smtplib.SMTP", mock_smtp_cls):
+        login_init = client.post("/api/auth/login/initiate", json={
+            "identifier": username,
+            "password": pw
+        })
+        assert login_init.status_code == 200
+        body = login_init.json()
+        assert body["delivery_mode"] == "SMTP_LIVE"
+        assert body["email"] == email1
+        assert "otp_preview" not in body  # Never expose OTP over API in live SMTP mode
+        mock_smtp_inst.starttls.assert_called_once()
+        mock_smtp_inst.login.assert_called_once_with("sender@gmail.com", "abcdefghijklmnop")
+        mock_smtp_inst.sendmail.assert_called_once()

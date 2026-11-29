@@ -6,27 +6,32 @@ import {
   ArrowLeft,
   ShieldAlert,
   UserPlus,
-  LogIn
+  LogIn,
+  Eye,
+  EyeOff
 } from "lucide-react";
 import { authService } from "./services/auth";
+import EmailOtpStep from "./components/EmailOtpStep";
 
 function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
-  const [email, setEmail] = useState("");
+  const [step, setStep] = useState(1); // 1 = Email & Password, 2 = 6-Digit Email OTP (Strict 2FA)
+  const [otpMeta, setOtpMeta] = useState(null);
+
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
 
   const [error, setError] = useState("");
   const [isNotRegistered, setIsNotRegistered] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleLogin = async (e) => {
+  const handleInitiateLogin = async (e) => {
     e.preventDefault();
     setError("");
     setIsNotRegistered(false);
 
-    // 1. Strict Email Validation
-    const emailCheck = authService.validateEmail(email);
-    if (!emailCheck.valid) {
-      setError(emailCheck.error);
+    if (!identifier.trim()) {
+      setError("Please enter your username or email address.");
       return;
     }
 
@@ -37,16 +42,21 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
 
     setIsSubmitting(true);
     try {
-      const user = await authService.login({
-        email: emailCheck.sanitized,
+      const res = await authService.initiateLogin({
+        identifier: identifier.trim(),
         password
       });
 
-      if (onLogin) {
-        onLogin(user);
-      }
+      setOtpMeta({
+        email: res.email || identifier.trim().toLowerCase(),
+        deliveryMode: res.delivery_mode || "DEV_SIMULATED",
+        expiresIn: res.expires_in_seconds || 300,
+        cooldown: res.resend_cooldown_seconds || 60,
+        otpPreview: res.otp_preview || null,
+      });
+      setStep(2);
     } catch (err) {
-      const msg = err.message || "Failed to sign in.";
+      const msg = err.message || "Failed to authenticate credentials.";
       setError(msg);
       if (
         msg.toLowerCase().includes("no account found") ||
@@ -57,6 +67,16 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyLoginOtp = async (enteredOtp) => {
+    const user = await authService.verifyLoginOtp({
+      email: otpMeta.email,
+      otp: enteredOtp,
+    });
+    if (onLogin) {
+      onLogin(user);
     }
   };
 
@@ -73,13 +93,15 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
           <p>Smart Emergency Response Network</p>
         </div>
 
-        <h2>Personnel Sign In</h2>
+        <h2>{step === 1 ? "Personnel Sign In" : "Two-Factor Verification"}</h2>
         <p className="login-subtitle">
-          Sign in with your verified email and password to access the operations console.
+          {step === 1
+            ? "Step 1 of 2 — Verify your password to receive a 6-digit Email OTP."
+            : "Step 2 of 2 — Enter the 6-digit OTP sent to your verified email."}
         </p>
 
         {/* Prominent Banner if user has not signed up yet */}
-        {isNotRegistered && (
+        {step === 1 && isNotRegistered && (
           <div style={{
             background: "rgba(245, 158, 11, 0.15)",
             border: "1px solid #f59e0b",
@@ -93,7 +115,7 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
               ⚠️ Account Not Found — Sign Up Required
             </strong>
             <p style={{ margin: "0 0 10px 0", lineHeight: "1.4" }}>
-              No personnel account exists for <strong>{email}</strong>. In SERN, all new users must complete registration first before being granted system access.
+              No personnel account exists for <strong>{identifier}</strong>. In SERN, all new users must complete registration first before being granted system access.
             </p>
             <button
               type="button"
@@ -117,7 +139,7 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
           </div>
         )}
 
-        {error && !isNotRegistered && (
+        {step === 1 && error && !isNotRegistered && (
           <div style={{
             background: "rgba(239, 68, 68, 0.15)",
             border: "1px solid #ef4444",
@@ -135,63 +157,88 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
           </div>
         )}
 
-        <form onSubmit={handleLogin}>
-          <label>Official Email Address</label>
-          <div className="login-input">
-            <Mail size={18} />
-            <input
-              type="email"
-              placeholder="e.g. name@domain.com"
-              value={email}
-              onChange={(e) => {
-                setEmail(e.target.value);
-                setIsNotRegistered(false);
-              }}
-              required
-              autoFocus
-            />
-          </div>
+        {step === 1 ? (
+          <form onSubmit={handleInitiateLogin}>
+            <label>Username or Email Address</label>
+            <div className="login-input">
+              <Mail size={18} />
+              <input
+                type="text"
+                placeholder="e.g. alex_morgan or name@domain.com"
+                value={identifier}
+                onChange={(e) => {
+                  setIdentifier(e.target.value);
+                  setIsNotRegistered(false);
+                }}
+                required
+                autoFocus
+              />
+            </div>
 
-          <label>Password</label>
-          <div className="login-input">
-            <LockKeyhole size={18} />
-            <input
-              type="password"
-              placeholder="Enter your password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-            />
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "14px" }}>
-            {onForgotPassword && (
+            <label>Password</label>
+            <div className="login-input">
+              <LockKeyhole size={18} />
+              <input
+                type={showPassword ? "text" : "password"}
+                placeholder="Enter your password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
               <button
                 type="button"
-                onClick={onForgotPassword}
-                style={{
-                  background: "transparent",
-                  border: "none",
-                  color: "#38bdf8",
-                  fontSize: "12px",
-                  cursor: "pointer"
-                }}
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                style={{ background: "transparent", border: "none", color: "#94a3b8", cursor: "pointer", padding: "4px" }}
               >
-                Forgot Password?
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>
-            )}
-          </div>
+            </div>
 
-          <button type="submit" className="login-submit" disabled={isSubmitting}>
-            {isSubmitting ? (
-              "Authenticating..."
-            ) : (
-              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                <LogIn size={16} /> Sign In to Console →
-              </span>
-            )}
-          </button>
-        </form>
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "14px" }}>
+              {onForgotPassword && (
+                <button
+                  type="button"
+                  onClick={onForgotPassword}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    color: "#38bdf8",
+                    fontSize: "12px",
+                    cursor: "pointer"
+                  }}
+                >
+                  Forgot Password?
+                </button>
+              )}
+            </div>
+
+            <button type="submit" className="login-submit" disabled={isSubmitting}>
+              {isSubmitting ? (
+                "Verifying & Sending OTP..."
+              ) : (
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <LogIn size={16} /> Verify Password & Send OTP →
+                </span>
+              )}
+            </button>
+          </form>
+        ) : (
+          <EmailOtpStep
+            email={otpMeta?.email || identifier}
+            deliveryMode={otpMeta?.deliveryMode || "DEV_SIMULATED"}
+            initialExpiresIn={otpMeta?.expiresIn || 300}
+            initialCooldown={otpMeta?.cooldown || 60}
+            otpPreview={otpMeta?.otpPreview}
+            submitLabel="Verify OTP & Sign In →"
+            onVerify={handleVerifyLoginOtp}
+            onResend={() => authService.resendEmailOtp({ email: otpMeta?.email || identifier, purpose: "LOGIN" })}
+            onBackToStep1={() => {
+              setStep(1);
+              setError("");
+            }}
+          />
+        )}
 
         <div className="login-footer" style={{ marginTop: "20px", textAlign: "center" }}>
           <p style={{ color: "#94a3b8", fontSize: "13px" }}>
@@ -213,7 +260,7 @@ function LoginPage({ onLogin, onBack, onRegister, onForgotPassword }) {
             </button>
           </p>
           <p style={{ fontSize: "11px", color: "#64748b", marginTop: "8px" }}>
-            🔒 Unauthorized access is strictly prohibited. Registration is verified before console privileges are granted.
+            🔒 Protected by Two-Factor Email OTP verification on signup and login.
           </p>
         </div>
       </div>

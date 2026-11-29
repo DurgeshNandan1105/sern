@@ -1,5 +1,6 @@
 import email.mime.multipart
 import email.mime.text
+import hmac
 import logging
 import random
 import smtplib
@@ -14,6 +15,13 @@ logger = logging.getLogger("sern.otp_service")
 
 # In-memory store for active OTP codes: { phone_or_email: { "otp": "123456", "expires_at": 1700000000, "email": "..." } }
 _OTP_CACHE: Dict[str, Dict[str, Any]] = {}
+
+# Dedicated Email 2FA store keyed by "{PURPOSE}:{email}": holds 6-digit OTP, 5-min TTL, 60s resend cooldown, and pending payload
+_EMAIL_OTP_CACHE: Dict[str, Dict[str, Any]] = {}
+
+OTP_EXPIRY_SECONDS = 300       # 5 minutes
+RESEND_COOLDOWN_SECONDS = 60   # 60 seconds
+MAX_OTP_ATTEMPTS = 5
 
 
 class OtpService:
@@ -86,9 +94,146 @@ class OtpService:
         return {"verified": True, "message": "Identity successfully verified via Two-Factor OTP."}
 
     @classmethod
-    def _dispatch_real_email(cls, recipient_email: str, otp: str, purpose: str) -> str:
-        """Send live email via SMTP if credentials are configured in .env."""
-        if not (settings.SMTP_USER and settings.SMTP_PASSWORD):
+    def _email_cache_key(cls, email_addr: str, purpose: str) -> str:
+        return f"{purpose.strip().upper()}:{email_addr.strip().lower()}"
+
+    @classmethod
+    def generate_email_otp(
+        cls,
+        email_addr: str,
+        purpose: str = "SIGNUP",
+        pending_data: Optional[Dict[str, Any]] = None,
+        enforce_cooldown: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Generates a 6-digit Email OTP (5-minute expiry, 60-second resend cooldown),
+        caches pending registration/login state until verification, and dispatches email.
+        """
+        cleaned_email = email_addr.strip().lower()
+        clean_purpose = purpose.strip().upper()
+        key = cls._email_cache_key(cleaned_email, clean_purpose)
+        now = time.time()
+
+        existing = _EMAIL_OTP_CACHE.get(key)
+        if enforce_cooldown and existing and now < existing.get("resend_available_at", 0):
+            wait_sec = max(1, int(existing["resend_available_at"] - now))
+            return {
+                "success": False,
+                "cooldown_remaining": wait_sec,
+                "error": f"Please wait {wait_sec}s before requesting another OTP.",
+            }
+
+        otp = str(random.randint(100000, 999999))
+        expires_at = now + OTP_EXPIRY_SECONDS
+        resend_available_at = now + RESEND_COOLDOWN_SECONDS
+
+        _EMAIL_OTP_CACHE[key] = {
+            "otp": otp,
+            "email": cleaned_email,
+            "purpose": clean_purpose,
+            "pending_data": pending_data if pending_data is not None else (existing.get("pending_data") if existing else None),
+            "expires_at": expires_at,
+            "resend_available_at": resend_available_at,
+            "attempts": 0,
+        }
+
+        email_status = cls._dispatch_real_email(cleaned_email, otp, clean_purpose, raise_on_smtp_error=True)
+        delivery_mode = "SMTP_LIVE" if email_status == "DELIVERED_REAL_EMAIL" else "DEV_SIMULATED"
+        logger.info(
+            "[EMAIL 2FA OTP] Purpose: %s | Email: %s | Mode: %s | Status: %s",
+            clean_purpose, cleaned_email, delivery_mode, email_status
+        )
+
+        result: Dict[str, Any] = {
+            "success": True,
+            "email": cleaned_email,
+            "purpose": clean_purpose,
+            "delivery_mode": delivery_mode,
+            "expires_in_seconds": OTP_EXPIRY_SECONDS,
+            "resend_cooldown_seconds": RESEND_COOLDOWN_SECONDS,
+            "email_status": email_status,
+            "message": (
+                f"6-digit verification code sent to {cleaned_email}. Check your inbox (valid 5 minutes)."
+                if delivery_mode == "SMTP_LIVE"
+                else f"6-digit OTP generated for {cleaned_email} (SMTP Dev Mode — add Google App Password in .env for real inbox delivery)."
+            ),
+        }
+        if delivery_mode != "SMTP_LIVE":
+            # Exposed only when SMTP is not configured so local testing is never blocked
+            result["otp_preview"] = otp
+        return result
+
+    @classmethod
+    def resend_email_otp(cls, email_addr: str, purpose: str = "SIGNUP") -> Dict[str, Any]:
+        """Resends a fresh 6-digit Email OTP if pending session exists and 60s cooldown has elapsed."""
+        cleaned_email = email_addr.strip().lower()
+        clean_purpose = purpose.strip().upper()
+        key = cls._email_cache_key(cleaned_email, clean_purpose)
+
+        existing = _EMAIL_OTP_CACHE.get(key)
+        if not existing:
+            return {
+                "success": False,
+                "not_found": True,
+                "error": "No active verification session found. Please restart the form.",
+            }
+
+        return cls.generate_email_otp(
+            email_addr=cleaned_email,
+            purpose=clean_purpose,
+            pending_data=existing.get("pending_data"),
+            enforce_cooldown=True,
+        )
+
+    @classmethod
+    def verify_email_otp(cls, email_addr: str, entered_otp: str, purpose: str = "SIGNUP") -> Dict[str, Any]:
+        """Verifies a 6-digit Email OTP and consumes the cached pending session on success."""
+        cleaned_email = email_addr.strip().lower()
+        clean_purpose = purpose.strip().upper()
+        key = cls._email_cache_key(cleaned_email, clean_purpose)
+
+        cached = _EMAIL_OTP_CACHE.get(key)
+        if not cached:
+            return {"verified": False, "error": "No pending OTP found or session expired. Please request a new code."}
+
+        if time.time() > cached["expires_at"]:
+            _EMAIL_OTP_CACHE.pop(key, None)
+            return {"verified": False, "error": "OTP has expired (5-minute limit). Please request a new code."}
+
+        clean_code = (entered_otp or "").strip()
+        if len(clean_code) != 6 or not clean_code.isdigit():
+            return {"verified": False, "error": "Please enter a valid 6-digit numeric OTP."}
+
+        if not hmac.compare_digest(cached["otp"], clean_code):
+            cached["attempts"] = cached.get("attempts", 0) + 1
+            if cached["attempts"] >= MAX_OTP_ATTEMPTS:
+                _EMAIL_OTP_CACHE.pop(key, None)
+                return {"verified": False, "error": "Too many incorrect OTP attempts. Please request a new code."}
+            remaining_tries = MAX_OTP_ATTEMPTS - cached["attempts"]
+            return {"verified": False, "error": f"Invalid OTP code. {remaining_tries} attempt(s) remaining."}
+
+        pending_data = cached.get("pending_data")
+        _EMAIL_OTP_CACHE.pop(key, None)
+        return {
+            "verified": True,
+            "email": cleaned_email,
+            "pending_data": pending_data,
+            "message": "Email OTP verified successfully.",
+        }
+
+    @classmethod
+    def _dispatch_real_email(
+        cls,
+        recipient_email: str,
+        otp: str,
+        purpose: str,
+        raise_on_smtp_error: bool = False,
+    ) -> str:
+        """Send live email via SMTP (supports TLS port 587 & SSL port 465) if configured in .env."""
+        smtp_user = (settings.SMTP_USER or "").strip()
+        smtp_pass = (settings.SMTP_PASSWORD or "").replace(" ", "").strip()
+
+        if not (smtp_user and smtp_pass):
             logger.info(
                 "[EMAIL SIMULATED] SMTP credentials not configured. OTP %s logged for email %s",
                 otp, recipient_email
@@ -96,23 +241,31 @@ class OtpService:
             return "SIMULATED_DISPATCH"
 
         try:
-            from_addr = settings.SMTP_FROM_EMAIL or settings.SMTP_USER
+            from_addr = (settings.SMTP_FROM_EMAIL or smtp_user).strip()
+            purpose_upper = (purpose or "LOGIN").upper()
+            action_label = "Account Registration Verification" if purpose_upper == "SIGNUP" else "Two-Factor Login Verification"
+
             msg = email.mime.multipart.MIMEMultipart("alternative")
-            msg["Subject"] = f"🚨 SERN Security: Your Verification Code is {otp}"
+            msg["Subject"] = f"SERN Security: {otp} is your {action_label} Code"
             msg["From"] = f"SERN Emergency Network <{from_addr}>"
             msg["To"] = recipient_email
 
-            text_content = f"SERN Smart Emergency Response Network\nYour 2FA verification code is: {otp}\nValid for 5 minutes."
+            text_content = (
+                f"SERN Smart Emergency Response Network\n"
+                f"{action_label}\n"
+                f"Your 6-digit verification code is: {otp}\n"
+                f"Valid for 5 minutes. Do not share this code."
+            )
             html_content = f"""
             <div style="font-family: Arial, sans-serif; background-color: #0b1727; color: #f8fafc; padding: 25px; border-radius: 12px; max-width: 480px; margin: auto; border: 1px solid #1e3a5f;">
               <div style="text-align: center; margin-bottom: 20px;">
-                <h2 style="color: #38bdf8; margin: 0;">🚑 SERN</h2>
+                <h2 style="color: #38bdf8; margin: 0;">SERN</h2>
                 <p style="color: #94a3b8; font-size: 13px; margin: 4px 0 0;">Smart Emergency Response Network</p>
               </div>
               <div style="background: rgba(15, 23, 42, 0.9); padding: 20px; border-radius: 8px; border: 1px solid #334155; text-align: center;">
-                <p style="color: #cbd5e1; font-size: 14px; margin-top: 0;">Your Two-Factor Authentication OTP:</p>
+                <p style="color: #cbd5e1; font-size: 14px; margin-top: 0;">{action_label} Code:</p>
                 <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8; margin: 15px 0;">{otp}</div>
-                <p style="color: #64748b; font-size: 12px; margin-bottom: 0;">Valid for 5 minutes. Do not share this code.</p>
+                <p style="color: #64748b; font-size: 12px; margin-bottom: 0;">Valid for 5 minutes. Do not share this code with anyone.</p>
               </div>
             </div>
             """
@@ -120,15 +273,22 @@ class OtpService:
             msg.attach(email.mime.text.MIMEText(text_content, "plain"))
             msg.attach(email.mime.text.MIMEText(html_content, "html"))
 
-            with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=8) as server:
-                server.starttls()
-                server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-                server.sendmail(from_addr, [recipient_email], msg.as_string())
+            if int(settings.SMTP_PORT) == 465:
+                with smtplib.SMTP_SSL(settings.SMTP_HOST, 465, timeout=10) as server:
+                    server.login(smtp_user, smtp_pass)
+                    server.sendmail(from_addr, [recipient_email], msg.as_string())
+            else:
+                with smtplib.SMTP(settings.SMTP_HOST, int(settings.SMTP_PORT), timeout=10) as server:
+                    server.starttls()
+                    server.login(smtp_user, smtp_pass)
+                    server.sendmail(from_addr, [recipient_email], msg.as_string())
 
             logger.info("[SMTP EMAIL DELIVERED] Successfully delivered OTP to %s", recipient_email)
             return "DELIVERED_REAL_EMAIL"
         except Exception as exc:
-            logger.warning("[SMTP EMAIL FAILED] Could not send email to %s: %s", recipient_email, exc)
+            logger.error("[SMTP EMAIL FAILED] Could not send email to %s: %s", recipient_email, exc)
+            if raise_on_smtp_error:
+                raise RuntimeError(f"Failed to send verification email via SMTP: {str(exc)}")
             return f"EMAIL_FALLBACK_SIMULATED: {str(exc)}"
 
     @classmethod

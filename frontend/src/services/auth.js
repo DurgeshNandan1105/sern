@@ -21,6 +21,32 @@ export const authService = {
     return { valid: true, sanitized: trimmed.toLowerCase() };
   },
 
+  // Validate password (minimum 8 characters, maximum 64 characters)
+  validatePassword: (password) => {
+    if (!password || typeof password !== "string" || password.length < 8) {
+      return { valid: false, error: "Password must be at least 8 characters." };
+    }
+    if (password.length > 64) {
+      return { valid: false, error: "Password must not exceed 64 characters." };
+    }
+    return { valid: true };
+  },
+
+  // Validate unique username (3-30 chars: letters, numbers, '.', '_', '-')
+  validateUsername: (username) => {
+    if (!username || typeof username !== "string") {
+      return { valid: false, error: "Username is required." };
+    }
+    const clean = username.trim().replace(/^@+/, "").toLowerCase();
+    if (!/^[a-zA-Z0-9._-]{3,30}$/.test(clean)) {
+      return {
+        valid: false,
+        error: "Username must be 3-30 characters using only letters, numbers, '.', '_', or '-'."
+      };
+    }
+    return { valid: true, sanitized: clean };
+  },
+
   // Get user initials for display avatar (e.g. "John Doe" -> "JD", "Admin" -> "AD")
   getInitials: (name) => {
     if (!name || typeof name !== "string") return "AD";
@@ -100,7 +126,118 @@ export const authService = {
     return users.some(u => u.email.toLowerCase() === email.trim().toLowerCase());
   },
 
-  // Register a new user with email and password
+  // Persist authenticated session cleanly in localStorage
+  _persistSession: (serverUser, token) => {
+    const role = serverUser?.role || "Ambulance Staff";
+    const credentialId = serverUser?.credential_id ?? serverUser?.credentialId ?? "";
+    const badge = authService.getVerificationBadge(role, credentialId);
+    const sessionUser = {
+      ...serverUser,
+      credentialId,
+      isEmailVerified: true,
+      isVerified: true,
+      verificationBadge: badge,
+    };
+
+    try {
+      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(sessionUser));
+      if (token) {
+        localStorage.setItem("sern_auth_token", token);
+      }
+      const users = authService.getRegisteredUsers();
+      const idx = users.findIndex((u) => u.email.toLowerCase() === sessionUser.email.toLowerCase());
+      if (idx >= 0) {
+        users[idx] = { ...users[idx], ...sessionUser };
+      } else {
+        users.push(sessionUser);
+      }
+      localStorage.setItem(STORAGE_KEY_USERS_DB, JSON.stringify(users));
+    } catch (e) {
+      console.warn("Failed to persist session:", e);
+    }
+    return sessionUser;
+  },
+
+  // Step 1 (Signup): Validate unique username, email & password -> send 6-digit Email OTP
+  initiateRegister: async ({ username, name, email, role, password, credentialId }) => {
+    const userVal = authService.validateUsername(username);
+    if (!userVal.valid) throw new Error(userVal.error);
+
+    const emailVal = authService.validateEmail(email);
+    if (!emailVal.valid) throw new Error(emailVal.error);
+
+    if (!name || name.trim().length < 2) {
+      throw new Error("Full name is required (minimum 2 characters).");
+    }
+    const passVal = authService.validatePassword(password);
+    if (!passVal.valid) throw new Error(passVal.error);
+
+    return sernApi.initiateRegister({
+      username: userVal.sanitized,
+      name: name.trim(),
+      email: emailVal.sanitized,
+      password,
+      role: role || "Ambulance Staff",
+      credential_id: credentialId ? credentialId.trim() : "",
+    });
+  },
+
+  // Step 2 (Signup): Verify 6-digit Email OTP -> save verified user -> log in
+  verifyRegisterOtp: async ({ email, otp }) => {
+    const emailVal = authService.validateEmail(email);
+    if (!emailVal.valid) throw new Error(emailVal.error);
+    if (!otp || otp.trim().length !== 6) {
+      throw new Error("Please enter the 6-digit verification code.");
+    }
+    const res = await sernApi.verifyRegisterOtp({
+      email: emailVal.sanitized,
+      otp: otp.trim(),
+    });
+    if (!res?.user) {
+      throw new Error("Verification failed. Please try again.");
+    }
+    return authService._persistSession(res.user, res.token);
+  },
+
+  // Step 1 (Strict 2FA Login): Verify username or email + password -> dispatch 6-digit Email OTP
+  initiateLogin: async ({ identifier, email, password }) => {
+    const rawIdent = (identifier || email || "").trim();
+    if (!rawIdent) throw new Error("Username or email address is required.");
+    if (!password) throw new Error("Please enter your password.");
+
+    return sernApi.initiateLogin({
+      identifier: rawIdent,
+      password,
+    });
+  },
+
+  // Step 2 (Strict 2FA Login): Verify 6-digit Email OTP -> log in
+  verifyLoginOtp: async ({ email, identifier, otp }) => {
+    if (!otp || otp.trim().length !== 6) {
+      throw new Error("Please enter the 6-digit verification code.");
+    }
+    const res = await sernApi.verifyLoginOtp({
+      email: email ? email.trim().toLowerCase() : undefined,
+      identifier: identifier ? identifier.trim().toLowerCase() : undefined,
+      otp: otp.trim(),
+    });
+    if (!res?.user) {
+      throw new Error("Verification failed. Please try again.");
+    }
+    return authService._persistSession(res.user, res.token);
+  },
+
+  // Resend Email OTP (subject to 60s server cooldown)
+  resendEmailOtp: async ({ email, purpose }) => {
+    const emailVal = authService.validateEmail(email);
+    if (!emailVal.valid) throw new Error(emailVal.error);
+    return sernApi.resendEmailOtp({
+      email: emailVal.sanitized,
+      purpose,
+    });
+  },
+
+  // Register a new user with email and password (direct helper)
   register: async ({ name, email, role, password, credentialId }) => {
     const emailVal = authService.validateEmail(email);
     if (!emailVal.valid) throw new Error(emailVal.error);
@@ -108,9 +245,8 @@ export const authService = {
     if (!name || name.trim().length < 2) {
       throw new Error("Full name is required (minimum 2 characters).");
     }
-    if (!password || password.length < 6) {
-      throw new Error("Password must be at least 6 characters.");
-    }
+    const passVal = authService.validatePassword(password);
+    if (!passVal.valid) throw new Error(passVal.error);
 
     const badge = authService.getVerificationBadge(role, credentialId);
 
