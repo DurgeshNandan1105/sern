@@ -205,7 +205,7 @@ SERN is developed collaboratively by a five-member team:
 
 8. **Resilient Emergency State Machine & Client-Side Error Boundary**:
    - Strict lifecycle state transitions (`PENDING` → `DISPATCHED` → `AT_SCENE` → `TRANSPORTING` → `COMPLETED`).
-   - Top-level React `ErrorBoundary` protecting against unhandled runtime crashes with one-click reload and session reset.
+   - Top-level React `ErrorBoundary` protecting against unhandled  and runtime crashes with one-click reload and session reset.
 
 ## 🔮 Future Scope
 
